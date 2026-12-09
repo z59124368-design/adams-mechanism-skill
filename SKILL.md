@@ -1,150 +1,144 @@
 ---
 name: adams-mechanism-skill
 description: >-
-  Assist engineers in inspecting imported CAD mechanism models in MSC/Hexagon Adams View,
-  designing reliability verification setups (especially folding/deployable mechanisms from CATIA/SolidWorks),
-  generating and statically validating staged Adams View Command Language (.cmd) setup scripts so the user
-  can import and click Run, diagnosing Adams Solver (.msg/.log) errors, and evaluating simulation results
-  across jamming, latching impact, positioning accuracy, structural load extraction, and worst-case/Monte Carlo.
+  High-speed, high-accuracy AI engineering skill for MSC/Hexagon Adams View mechanism modeling and
+  reliability verification across any CAD source (SolidWorks, Siemens NX, CATIA, PTC Creo, Inventor,
+  Fusion 360). Inspects exported .cmd models with automatic spatial hinge/overconstraint detection,
+  compiles unit-consistent staged .cmd scripts deterministically with 3D Gruebler DOF verification
+  and static linting, diagnoses Adams Solver (.msg/.log) failures with patch snippets, and
+  quantitatively evaluates PostProcessor (.csv/.tab) results for jamming, latching impact, peak
+  aliasing, positioning accuracy, and FEA load extraction.
 ---
 
 # Adams Mechanism Setup & Reliability Verification Skill
 
-This skill implements an end-to-end **"User imports CAD -> Agent inspects `.cmd` -> Confirm plan -> Generate & validate staged `.cmd` -> User imports & clicks Run -> Agent diagnoses logs & scores reliability"** workflow for MSC/Hexagon Adams View.
+This skill implements a **closed-loop, compiler-backed engineering workflow** for MSC/Hexagon Adams View (works with **SolidWorks, Siemens NX, CATIA, PTC Creo, Inventor, Fusion 360**, and **MMKS / MKS / IPS** unit systems):
 
-## Core Principles
+> **CAD Export -> Adams View 2-Min Prep -> `inspect_adams_cmd.py` (Spatial + Blocker Audit) -> Confirm Plan -> `generate_adams_cmd.py` (3D Gruebler + Deterministic Compile + Auto-Lint) -> User Imports & Runs -> `parse_adams_msg.py` (Log Diagnosis + Patch) / `evaluate_results.py` (Quantitative Scorecard + FEA Loads)**
 
-1. **Inspect before prescribing**: Always parse the user's exported `.cmd` file using [inspect_adams_cmd.py](./scripts/inspect_adams_cmd.py) before writing any setup command. Never invent Part, Marker, or Geometry names.
-2. **Confirm before scripting**: Present a concise confirmation table (kinematic topology with 3D Gruebler DOF = target & 0 redundancy, actuation, stop/contact pairs, reliability metrics) and batch any missing engineering parameters in a single turn.
-3. **Progressive staging (never dump everything into one script)**: Always separate ideal kinematics (`01`), nonlinear reliability physics (`02`), and worst-case/parametric overrides (`03`) so the user verifies `Redundant Constraints = 0` and interference-free motion before adding friction and impact contact.
-4. **Validate before delivery**: Run [validate_adams_cmd.py](./scripts/validate_adams_cmd.py) against the user's `model_base.cmd` on every generated `.cmd` script (including patches) and fix all `ERROR`s before handing files to the user. Keep all generated `.cmd` code **and `!` comments** pure ASCII English.
-5. **Version-safe `.cmd` generation**: If `model_base.cmd` already contains an entity type or solver block, mirror its exact keyword syntax. For version-sensitive settings (native joint friction, HHT integrator dialog), include an explicit 10-second GUI checklist and remind the user they can click once in GUI and paste the last 10 lines of `aview.log` to align syntax.
-6. **Respect CAD geometry limits**: An AI cannot infer unmarked 3D hole axes from raw STEP solids. If hinge Markers are missing, guide the user through the 2-minute Marker prep instead of guessing coordinates.
+## Core Principles (Speed & Accuracy First)
+
+1. **Inspect before prescribing**: Always run [inspect_adams_cmd.py](./scripts/inspect_adams_cmd.py) on the user's exported `model_base.cmd`. Never invent Part, Marker, or Geometry names; act immediately on `Pre-Flight Checks & Blockers` (especially gravity/unit mismatch, zero mass, and coaxial hinge alerts).
+2. **Compile deterministically — don't hand-type 300 lines of `.cmd` boilerplate**: Prefer writing a compact JSON spec and compiling all 3 staged scripts in milliseconds via [generate_adams_cmd.py](./scripts/generate_adams_cmd.py). This guarantees exact 3D Gruebler DOF checks, zero `MMKS`/`MKS`/`IPS` unit conversion mistakes, exact `deg -> rad` conversions, pure ASCII output, and automatic inline validation via [validate_adams_cmd.py](./scripts/validate_adams_cmd.py).
+3. **Confirm before generating**: Present a single concise confirmation table (kinematic topology + 3D Gruebler DOF = target & 0 redundancy, actuation, `BISTOP` vs 3D contact plan, reliability allowables) and batch any missing numbers in one turn.
+4. **Progressive staging**: Always separate clean kinematics (`01`), nonlinear physics (`02`), and worst-case overrides (`03`). Never dump friction and 3D contact into a model before verifying `Redundant Constraints = 0`.
+5. **Validate every `.cmd` before delivery**: Even for manual edits or Stage 4 patch scripts, always run [validate_adams_cmd.py](./scripts/validate_adams_cmd.py) with `--base model_base.cmd` and eliminate all `ERROR`s before handing files to the user.
+6. **Quantify results — don't eyeball plots**: Whenever the user exports Adams PostProcessor `.csv`/`.tab` data, run [evaluate_results.py](./scripts/evaluate_results.py) to compute exact deployment time, rebound, impact peak aliasing (`< 10 pts` check), latch engagement, steady-state error, and simultaneous FEA peak loads.
 
 ---
 
 ## End-to-End Workflow
 
-### Phase 0: Guide User's 2-Minute Prep (When No `.cmd` File Exists Yet)
+### Phase 0: 2-Minute Multi-CAD & Adams View Prep (When No `.cmd` Exists Yet)
 
-If the user has not exported a `.cmd` file from Adams View yet, give them this checklist:
+Guide the user based on their CAD tool (see [deployable-reliability-guide.md](./references/deployable-reliability-guide.md) for CAD-specific export settings):
 
-1. **In CAD (e.g., CATIA)**:
-   - Place the mechanism in its **exact initial folded state** with **>= 0.1 mm clearance** at all hard stops and latches.
-   - Remove cosmetic fasteners; merge rigidly bolted sub-assemblies; record real mass (`kg`) and inertia (`kg·mm^2`, note CATIA `kg·m^2 × 1e6`) via *Measure Inertia*.
-   - Export as **STEP AP214 (`.stp`)** (CATIA) or **Parasolid (`.x_t`)** (SolidWorks/NX/Creo) using **pure ASCII English paths and filenames**.
+1. **In CAD (SolidWorks / Siemens NX / CATIA / PTC Creo / Inventor / Fusion 360)**:
+   - Place the mechanism in its **exact initial state** (e.g., folded/retracted) with **>= 0.1 mm clearance** at all stops/latches.
+   - Suppress cosmetic fasteners; merge rigidly bolted sub-parts; record real mass & inertia (`kg`, `kg·mm^2` or `kg·m^2`) from CAD Mass/Inertia Properties.
+   - Export with **pure ASCII English paths and filenames**:
+     - **SolidWorks / Siemens NX / Creo**: prefer **Parasolid (`.x_t`)** (native Adams geometry kernel — zero translation loss) or STEP AP214.
+     - **CATIA / Inventor / Fusion 360**: export **STEP AP214 (`.stp`)**.
 2. **In Adams View**:
-   - New Model -> set Units (`MMKS`) and Gravity (`-Y` or `-Z` matching CAD).
-   - `File -> Import` the CAD file.
-   - Rename key moving Parts to clean ASCII names (e.g., `Base`, `Arm_1`, `Arm_2`, `Latch_Pin`).
-   - Drop **Markers** at hinge centers with **Z-axis aligned along the rotation/slide axis** (`M_H1`, `M_H2`, `M_Latch_Axis`) plus tip/target points (`M_Tip`, `M_Target`).
-   - Export baseline snapshot: `File -> Export -> Adams View Command File` -> save as `model_base.cmd` and share its path.
+   - New Model -> set Units (`MMKS` / `MKS` / `IPS`) and Gravity vector matching CAD (in `MMKS`, gravity is `9806.65 mm/s^2`, NOT `9.81`!).
+   - `File -> Import` the CAD file; rename moving Parts to clean ASCII names (`Base`, `Arm_1`, `Arm_2`, `Latch_Pin`).
+   - Drop **Markers** at hinge/slide centers with **Z-axis aligned along the rotation/slide axis** (`M_H1`, `M_H2`, `M_Latch_Axis`) plus tip/target points (`M_Tip`, `M_Target`).
+   - Export baseline snapshot: `File -> Export -> Adams View Command File` -> save as `model_base.cmd`.
 
 ---
 
-### Phase 1: Inspect & Understand the Model
+### Phase 1: High-Speed Model & Spatial Topology Inspection
 
-Run [inspect_adams_cmd.py](./scripts/inspect_adams_cmd.py) (resolve relative to this `SKILL.md` directory; use `python` or `py -3` on Windows, `python3` on macOS/Linux):
+Run [inspect_adams_cmd.py](./scripts/inspect_adams_cmd.py) (use `python` or `py -3` on Windows, `python3` on macOS/Linux):
 
 ```bash
 python3 "<skill_dir>/scripts/inspect_adams_cmd.py" "<path/to/model_base.cmd>"
 ```
+*(Optional: pass `--emit-spec` to generate a pre-populated starter JSON skeleton for Phase 3.)*
 
-Report back a compact summary covering:
-- Model name (e.g., `.MODEL_1`), Units, Gravity vector, Materials, and CAD/Parasolid import files.
-- Parts list with exact database paths, mass/inertia status, and exact Solid geometry names (`SOLID1`, etc., required for `contact create`).
-- User-placed Markers with coordinates, orientations, and computed **Z-axis unit vectors**.
-- Any existing Joints, Motions, Forces, Contacts, or Solver settings.
-
-**Check `Pre-Flight Checks & Blockers` immediately**:
-- **Non-ASCII or unsafe names** (spaces/hyphens)? Ask user to rename to ASCII before simulating.
-- **Missing or zero mass** on moving rigid parts? Ask which material (`steel`, `aluminum`, `titanium`, custom density in `kg/mm^3`) or explicit CAD mass/inertia (`kg`, `kg·mm^2`) to assign.
-- **Missing hinge Markers**? Ask user to drop reference Markers (or provide coordinates & axis vectors) before writing joints.
+Report a crisp summary covering:
+- Model name, detected Unit System (`MMKS`/`MKS`/`IPS`), Gravity vector, Materials, and CAD/Parasolid import files.
+- **Pre-Flight Checks & Blockers**: flag any gravity/unit mismatch, non-ASCII/unsafe names, missing or zero-mass parts, or missing user Markers immediately.
+- **Spatial Topology Hints**: highlight auto-detected **co-located marker pairs** (ready-to-connect mating hinges) and **coaxial bearing warnings** (`Revolute + Cylindrical` required).
+- Exact Parts, Solid geometry paths (`SOLID1`, etc.), and Markers with computed 3-1-3 Euler **Z-axis unit vectors**.
 
 ---
 
-### Phase 2: Confirm Simulation Plan & Missing Inputs (One Turn)
+### Phase 2: Confirm Simulation Plan & Batch Missing Inputs
 
-Consult [deployable-reliability-guide.md](./references/deployable-reliability-guide.md) when planning folding/deployable reliability verification. Present a concise confirmation table covering:
+Consult [deployable-reliability-guide.md](./references/deployable-reliability-guide.md) and present one concise confirmation table:
 
 1. **Fixed Ground Part(s)**: Which part(s) lock to `ground`.
-2. **Joint Topology & Anti-Overconstraint Plan**: Exact joint types (`Revolute`, `Cylindrical`, `Spherical`, `Translational`, `Inline`, `Coupler`, `Bushing`) with a quick **3D Gruebler DOF check** confirming expected DOF and `Redundant Constraints = 0`.
-3. **Actuation & Resistive Loads**:
-   - Spring-driven: preload torque (`N·mm`), stiffness (`N·mm/rad` or `N·mm/deg`), damping, harness drag.
-   - Motion-driven: smooth `STEP5(time, ...)` starting from exact initial angle (`0.0d`). Warn against displacement `MOTION` through over-center toggle dead points.
-4. **Stop & Latching Strategy (Two-Track Option)**:
-   - **Track 1 (`BISTOP` fast stop)**: Recommended first when validating deployment timing, torque margin, or running Monte Carlo sweeps.
-   - **Track 2 (3D `solid_to_solid` Contact)**: Exact `i_geometry_name` vs `j_geometry_name` pairs, Hertzian `K/e/C/dmax`, and joint friction parameters (`pin_radius`, $\mu_s/\mu_d$).
-5. **Reliability Verification Targets & Pass Criteria**: Deployment angle/time, torque margin ($\ge 2.0$ aerospace / $\ge 1.5$ industrial), latch lock confirmation, peak stop impact force / tip G-load, steady-state tip error, peak joint reactions for FEA.
+2. **Joint Topology & 3D Gruebler DOF Check**: Exact joint types (`fixed`, `revolute`, `cylindrical`, `spherical`, `translational`, `hooke`, `planar`, `inline`, `inplane`, `coupler`, `bushing`) verifying $\text{DOF} = 6 N_{\text{moving}} - \sum c_i = \text{target}$ with **`Redundant Constraints = 0`**.
+3. **Actuation & Resistive Loads**: Torsion/linear spring parameters (preload, stiffness, damping, harness drag) or smooth `STEP5` motion law (never use displacement `MOTION` across over-center toggle dead points).
+4. **Two-Track Stop & Contact Plan**:
+   - **Track 1 (`BISTOP` fast stop)**: Recommended first for deployment dynamics, torque margin, and fast Adams Insight Monte Carlo sweeps.
+   - **Track 2 (3D `solid_to_solid` Contact)**: Exact `SOLID*` pairs, Hertzian `K/e/C/dmax`, and joint friction (`pin_radius`, $\mu_s/\mu_d$).
+5. **Reliability Allowables**: Target angle/time, torque margin ($\ge 2.0$ aerospace / $\ge 1.5$ industrial), max impact force, latch lock travel, tip error tolerance, max shock G-load.
 
-If any key engineering numbers are missing, ask for them in one compact bulleted block (Adams version, drive parameters, target angle/time, latch type, load/accuracy allowables) and wait for confirmation before scripting.
+Ask for any missing numbers in one compact bulleted list and wait for user confirmation.
 
 ---
 
-### Phase 3: Generate & Statically Validate Staged `.cmd` Scripts
+### Phase 3: Deterministic Staged `.cmd` Compilation & Auto-Validation
 
-Consult [cmd-syntax-cheatsheet.md](./references/cmd-syntax-cheatsheet.md) for verified AVCL syntax, `MMKS` unit consistency (`density` in `kg/mm^3`, `AZ`/`WZ` in radians), and `relative_to` marker cloning.
+Consult [cmd-syntax-cheatsheet.md](./references/cmd-syntax-cheatsheet.md) for any custom AVCL expressions.
 
-Generate modular, **pure-ASCII** incremental `.cmd` files in the user's working directory:
+#### Fast-Path (Recommended — 100% Syntax & Unit Safe)
+Write a concise JSON engineering spec (`setup_spec.json`, e.g. via `--emit-spec`) and compile + validate all 3 staged scripts in a single command:
 
-1. **`01_base_kinematics.cmd`** (Stage 1 — Verify DOF & interference-free motion):
-   - Assign materials/mass properties (`part modify rigid_body mass_properties`).
-   - Create paired `AI_MAR_*_I` and `AI_MAR_*_J` markers via `relative_to` cloning (zero assembly error, `AZ = 0` at folded state).
-   - Create static-determinate joints (`Redundant Constraints = 0`).
-   - Create baseline drive (ideal SFORCE torsion spring or smooth `STEP5` motion) and kinematic measures.
-   - End with `model verify model_name = .<MODEL>`.
+```bash
+python3 "<skill_dir>/scripts/generate_adams_cmd.py" setup_spec.json \
+  --base "<path/to/model_base.cmd>" \
+  --out-dir "<output_dir>"
+```
 
-2. **`02_physics_reliability.cmd`** (Stage 2 — Nonlinear physics & reliability instrumentation):
-   - Add joint friction (native syntax if known, `JOINT()` SFORCE fallback, or explicit 10-second GUI checklist — **never** `FM(I,J)`) and cable/harness drag.
-   - Add `BISTOP` surrogate stop and/or 3D `solid_to_solid` `contact create` (using verified `SOLID*` paths).
-   - Add reliability measures (contact force, joint reaction force, latch pin displacement, tip G-load, tip positioning error `DM`).
-   - Include the 3-step **HHT Solver GUI checklist** (`Settings -> Solver -> Dynamics -> Integrator: HHT, Error: 1e-4, Formulation: I3/SI2, Hmax <= 1e-3`).
+This automatically:
+- Runs the **3D Gruebler DOF & coaxial overconstraint analyzer**;
+- Converts all units (`N·m -> N·mm`, `deg -> rad`, `kg·m^2 -> kg·mm^2`, material densities in `kg/mm^3` / `kg/m^3` / `lbm/in^3`);
+- Emits pure-ASCII **`01_base_kinematics.cmd`**, **`02_physics_reliability.cmd`**, and **`03_worst_case_overrides.cmd`** (Cold/Jamming, Hot/Peak-Impact, Multi-Orientation Gravity templates);
+- Runs **`validate_adams_cmd.py`** inline against `model_base.cmd`!
 
-3. **`03_worst_case_overrides.cmd`** (Stage 3 — Optional worst-case margin & parametric checks):
-   - Define `variable create` / `variable modify` overrides for cold/high-friction jamming ($1.5\times \sim 2.0\times$ friction, $-10\% \sim -15\%$ spring, $+1.5\times$ harness drag, 1g opposed/lateral gravity) and hot/low-friction peak impact ($+15\%$ spring, 1g assisted gravity).
-
-#### Mandatory Pre-Delivery Validation Step
-Before sending scripts to the user, run [validate_adams_cmd.py](./scripts/validate_adams_cmd.py) against `model_base.cmd`:
+#### Custom / Manual `.cmd` Edits or Patches
+Whenever you hand-edit a `.cmd` file or author a custom `patch_XX_<issue>.cmd` (using `modify` / `attributes`, never duplicating `create`), validate it before delivering:
 
 ```bash
 python3 "<skill_dir>/scripts/validate_adams_cmd.py" --base "<path/to/model_base.cmd>" 01_base_kinematics.cmd 02_physics_reliability.cmd
 ```
 
-Fix every reported `ERROR` (and inspect any `WARNING` such as MMKS density mismatch or abrupt motion law) before delivering the files.
-
 ---
 
-### Phase 4A: Handover Checklist & Error Log Diagnosis
+### Phase 4A: Run Checklist & Automated Log Diagnosis
 
 Hand validated scripts to the user with this concise **Run Checklist**:
 1. Save a backup `.bin` copy of the clean CAD database first (`File -> Save Database As`).
 2. Import `01_base_kinematics.cmd` (`File -> Import -> Adams View Command File`).
-3. Confirm in the `Model Verify` window: **`Redundant Constraints = 0`** and expected DOF, then run a **Dynamic (Transient)** simulation (NOT Static+Dynamic for free-deploying arms; e.g., `End Time = 2.0`, `Steps = 500`) to verify smooth motion with no CAD penetration.
-4. Only after Stage 1 passes, import `02_physics_reliability.cmd`, switch Solver to **`HHT`** (`Error = 1e-4`), increase `Steps` (`2000–5000` for impact), and click **Run**.
+3. Confirm in `Model Verify`: **`Redundant Constraints = 0`** and expected DOF, then run **Dynamic (Transient)** directly (NOT Static+Dynamic for free-deploying mechanisms; e.g. `End Time = 2.0`, `Steps = 500`).
+4. Only after Stage 1 passes cleanly, import `02_physics_reliability.cmd`, configure Solver via GUI (`Settings -> Solver -> Dynamics -> Integrator: HHT, Error: 1e-4, Formulation: I3/SI2, Hmax <= 1e-3`), set `Steps = 2000–5000`, and click **Run**.
 
-#### When the User Reports Solver Failure or Import Errors
-Ask for the Adams Solver **`.msg`** file or **`aview.log`** / Command Window error snippet, then run [parse_adams_msg.py](./scripts/parse_adams_msg.py):
+#### When Solver Fails or Import Errors Occur
+Ask for the Adams Solver `.msg` file or `aview.log` snippet and run [parse_adams_msg.py](./scripts/parse_adams_msg.py):
 
 ```bash
 python3 "<skill_dir>/scripts/parse_adams_msg.py" "<path/to/run.msg>"
 ```
 
-Translate the diagnostic output into:
-1. **Plain-language root cause** referencing the exact offending entities (`JOINT/n`, `CONTACT/n`, `.MODEL.AI_...`), detected integrator (`GSTIFF` vs `HHT`), and failure timestamp.
-2. A minimal **`patch_XX_<issue>.cmd`** file using `modify` / `attributes` commands (never duplicating `create`!), validated via `validate_adams_cmd.py` before delivery.
+Translate the output into:
+1. Exact root cause (citing offending `JOINT/n`, `CONTACT/n`, `.MODEL.*`, detected integrator `GSTIFF` vs `HHT`, and crash timestamp).
+2. A minimal validated **`patch_XX_<issue>.cmd`** using `modify`/`attributes` (leverage the auto-generated patch snippet when applicable).
 
 ---
 
-### Phase 4B: Post-Run Result Review (When Simulation Succeeds)
+### Phase 4B: Quantitative Post-Run Evaluation & FEA Load Extraction
 
-When the user shares peak values, exported measure `.csv`/`.tab` data, or Adams PostProcessor screenshots after a successful run:
-1. **Verify Numerical Sanity First**:
-   - Contact penetration `< 2 * dmax` (no tunneling)?
-   - Impact pulse sampled by `>= 10` output points (no peak aliasing)?
-   - No unphysical post-impact kinetic energy spikes?
-2. **Deliver a 5-Dimension Reliability Scorecard**:
-   - **Deployment / Jamming**: Achieved target angle & time? Torque margin $\ge 2.0$ (or $\ge 1.5$) even in Stage 3 worst-case?
-   - **Impact & Rebound**: Peak stop contact force & tip G-load within allowables?
-   - **Latching Engagement**: Did latch pin seat fully before arm rebound?
-   - **Positioning Accuracy**: Steady-state post-lock `DM(M_Tip, M_Target)` within tolerance (with `Bushing` compliance)?
-   - **Structural Load Extraction**: Summarize peak joint reaction forces/torques (`FX, FY, FZ, FM, TX, TY, TZ`) and peak stop contact load ready for CATIA GPS/GAS or ANSYS static FEA (and flag if slender arm flexibility warrants Adams Flex `.mnf`).
+When a run succeeds, ask the user to export their key Measures from Adams PostProcessor as `.csv` or `.tab` (`File -> Export -> Table`), then run [evaluate_results.py](./scripts/evaluate_results.py):
+
+```bash
+python3 "<skill_dir>/scripts/evaluate_results.py" "<path/to/results.csv>" \
+  --target-deg 180 --max-time 2.0 --max-impact 1500 --latch-threshold 5.0 --max-tip-err 0.2 --max-g 25
+```
+
+Deliver:
+1. **Numerical Sanity Verdict**: Flag any **peak aliasing** (`pulse_samples < 10`), excessive penetration (`> 2 * dmax`), or unphysical energy jump.
+2. **5-Dimension Reliability Scorecard**: Deployment/Jamming, Latching Impact & Rebound, Latch Engagement (catching bounce-out), Steady-State Positioning Accuracy, and Tip Shock G-Load.
+3. **Simultaneous FEA Peak Load Table**: Ready to import into **ANSYS, Abaqus, Nastran, SolidWorks Simulation, CATIA GPS/GAS, or Creo Simulate** (and recommend Adams Flex `.mnf` if slender arms exhibit significant dynamic bending).

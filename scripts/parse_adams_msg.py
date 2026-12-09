@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Parse MSC/Hexagon Adams Solver (.msg) or Adams View (.log) output files to extract:
-- Run status and detected integrator / formulation settings (HHT vs GSTIFF, I3/SI2, Error, Hmax)
-- DOF / Gruebler count and dropped redundant constraints
+High-speed, zero-dependency parser for MSC/Hexagon Adams Solver (.msg) and Adams View (.log) files.
+
+Extracts:
+- Run status (SUCCESS / SUCCESS_WITH_WARNINGS / FAILED / WARNINGS)
+- Detected integrator & formulation (HHT vs GSTIFF, I3/SI2, ERROR, HMAX, HMIN)
+- Numeric Gruebler DOF & redundant constraint counts
 - Referenced Solver entities (JOINT/n, CONTACT/n, MARKER/n, .MODEL.OBJECT)
-- Simulation timestamps reached before completion or crash
-- Multi-line Errors, Warnings, and targeted mechanical-engineering root-cause hints
+- Simulation timestamps & exact step-size collapse / crash time
+- 12+ automated mechanical-engineering root-cause rules + ready-to-import patch .cmd hints
 
 Zero external dependencies (Python 3.8+ standard library only).
 """
@@ -15,7 +18,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 
 DIAGNOSTIC_RULES = [
@@ -32,12 +35,12 @@ DIAGNOSTIC_RULES = [
     (
         "static_equilibrium_failure",
         re.compile(r"static\s+equilibrium.*fail|statics?\s+failed|failed\s+to\s+find\s+static", re.I),
-        "Static equilibrium analysis failed. Folding/deployable mechanisms have free deployment DOF under spring/gravity loads and usually have NO static equilibrium until hitting a stop — run Dynamic (Transient) directly instead of Static+Dynamic.",
+        "Static equilibrium analysis failed. Free-deploying mechanisms under spring/gravity loads typically have NO static equilibrium prior to hitting a stop — run Dynamic (Transient) directly instead of Static+Dynamic.",
     ),
     (
         "initial_penetration_or_contact",
         re.compile(r"initial\s+(?:overlap|penetration)|penetration\s+depth|depth.*exceed|contact.*(?:failed|error|warning)", re.I),
-        "Severe contact penetration or initial geometry overlap detected. Verify >= 0.1 mm clearance in initial CAD state, reduce contact stiffness K (e.g. 2e4-5e4 N/mm^1.5), increase dmax slightly, or shrink Hmax around impact.",
+        "Severe contact penetration or initial geometry overlap detected. Verify >= 0.1 mm clearance in initial CAD state, reduce contact stiffness K (e.g. 2e4-5e4 N/mm^1.5), raise dmax slightly, or shrink Hmax around impact.",
     ),
     (
         "contact_geometry_or_facet",
@@ -47,12 +50,12 @@ DIAGNOSTIC_RULES = [
     (
         "friction_chatter_or_stiction",
         re.compile(r"friction.*(?:converg|step|discontin|stiction|chatter)|stiction\s+transition", re.I),
-        "Friction stick-slip chatter is stalling the solver. Increase stiction_transition_velocity (e.g. 1.0 -> 5.0 mm/s or 0.01 -> 0.05 rad/s) and friction_transition_velocity, or verify joint reaction forces are free of redundant-constraint spikes.",
+        "Friction stick-slip chatter is stalling the solver. Increase stiction_transition_velocity (e.g. 1.0 -> 5.0 mm/s or 0.05 -> 0.1 rad/s) and friction_transition_velocity, or verify joint reaction forces are free of redundant-constraint spikes.",
     ),
     (
         "corrector_or_integrator_failure",
         re.compile(r"corrector\s+failed|integrator\s+failed|\bhmin\b|minimum\s+step\s+size|failed\s+to\s+converge|maximum\s+number\s+of\s+iterations", re.I),
-        "Dynamic integrator failed to converge (hit HMIN or corrector limit). Try: (1) switch Integrator to HHT with Error=1e-4, (2) reduce contact stiffness K or increase damping/dmax, (3) verify smooth STEP5 drive laws, (4) check for toggle/dead-point lock-up.",
+        "Dynamic integrator failed to converge (hit HMIN or corrector limit). Try: (1) switch Integrator to HHT with Error=1e-4, (2) soften contact stiffness K or increase damping/dmax, (3) verify smooth STEP5 drive laws, (4) check for toggle/dead-point lock-up.",
     ),
     (
         "singular_matrix",
@@ -86,11 +89,8 @@ SOLVER_ENTITY_RE = re.compile(
     r"SPRINGDAMPER|FRICTION|DIFF|VARIABLE|SENSOR|FLEX_BODY|COUPLER)/\d+\b",
     re.I,
 )
-
 DB_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])(\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)")
-
 ZERO_ERROR_LINE_RE = re.compile(r"\b(?:0|no)\s+errors?\b|\berrors?\s*[:=]\s*0\b", re.I)
-
 INTEGRATOR_RE = re.compile(
     r"\b(?:INTEGRATOR\s*=\s*|Using\s+)(HHT|GSTIFF|WSTIFF|ABAM|RKF45|CONSTANT_BDF|NEWMARK)\b",
     re.I,
@@ -100,6 +100,21 @@ SOLVER_PARAM_RE = re.compile(
     r"\b(ERROR|HMAX|HMIN|KMAX|MAXIT)\s*=\s*([+-]?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?)",
     re.I,
 )
+TIME_RE = re.compile(
+    r"\btime\s*(?:[=:]\s*|\s+(?:is\s+)?)(?=[+-]?\d)([+-]?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?)",
+    re.I,
+)
+NUMERIC_TABLE_ROW_RE = re.compile(
+    r"^\s*([+-]?\d+\.\d+(?:[Ee][+-]?\d+)?)\s+[+-]?\d+\.\d+(?:[Ee][+-]?\d+)?\s+\d+"
+)
+GRUEBLER_NUM_RE = re.compile(r"(?:gruebler\s+count|degrees\s+of\s+freedom)\s*[:=]\s*([+-]?\d+)", re.I)
+COMPLETION_RE = re.compile(r"simulation\s+completed|finished\s+normally|end\s+of\s+adams|completed\s+successfully", re.I)
+ABORT_RE = re.compile(r"simulation\s+failed|execution\s+terminated|terminated\s+abnormally|aborting\s+simulation|cannot\s+continue", re.I)
+ERROR_START_RE = re.compile(r"^(?:ERROR|FATAL|\*\*\*\s*ERROR|----\s*ERROR)", re.I)
+WARNING_START_RE = re.compile(r"^(?:WARNING|\*\*\*\s*WARNING|----\s*WARNING)", re.I)
+INLINE_ERROR_RE = re.compile(r"\b(?:ERROR:|Command\s+failed|Syntax\s+error)\b", re.I)
+GRUEBLER_LINE_RE = re.compile(r"gruebler|degrees\s+of\s+freedom|number\s+of\s+dof", re.I)
+REDUNDANT_LINE_RE = re.compile(r"redundant|removed\s+from\s+the\s+analysis", re.I)
 
 
 def extract_entities(text: str) -> List[str]:
@@ -115,11 +130,33 @@ def extract_entities(text: str) -> List[str]:
     return found
 
 
+def build_patch_suggestions(res: Dict[str, Any], triggered_rules: Set[str]) -> List[str]:
+    """Generate concrete copy-paste AVCL patch hints for offending entities."""
+    patches: List[str] = []
+    db_entities = [e for e in res["referenced_entities"] if e.startswith(".")]
+    contact_paths = [e for e in db_entities if "cnt" in e.lower() or "contact" in e.lower()]
+    if (
+        {"initial_penetration_or_contact", "corrector_or_integrator_failure"} & triggered_rules
+        and contact_paths
+    ):
+        for cp in contact_paths[:3]:
+            patches.append(
+                f"! Soften suspect contact `{cp}` (reduce K, widen dmax, raise damping)\n"
+                f"contact modify &\n"
+                f"   contact_name = {cp} &\n"
+                f"   stiffness = 2.0e4 &\n"
+                f"   damping = 40.0 &\n"
+                f"   dmax = 0.10"
+            )
+    return patches
+
+
 def parse_msg_file(filepath: Path, max_items: int = 30) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "file": str(filepath),
         "status": "UNKNOWN",
         "solver_info": {},
+        "gruebler_dof": None,
         "gruebler_lines": [],
         "redundant_lines": [],
         "errors": [],
@@ -127,6 +164,7 @@ def parse_msg_file(filepath: Path, max_items: int = 30) -> Dict[str, Any]:
         "referenced_entities": [],
         "time_progress": [],
         "diagnostics": [],
+        "suggested_patches": [],
         "counts": {
             "total_lines": 0,
             "errors": 0,
@@ -142,6 +180,12 @@ def parse_msg_file(filepath: Path, max_items: int = 30) -> Dict[str, Any]:
 
     block_mode: str = ""
     block_lines: List[str] = []
+
+    def record_time(tval: str):
+        if len(result["time_progress"]) < 5:
+            result["time_progress"].append(tval)
+        else:
+            result["time_progress"][-1] = tval
 
     def record_entities(text: str):
         for ent in extract_entities(text):
@@ -173,79 +217,81 @@ def parse_msg_file(filepath: Path, max_items: int = 30) -> Dict[str, Any]:
             result["counts"]["total_lines"] += 1
             line = raw_line.rstrip("\r\n")
             stripped = line.strip()
+            if not stripped:
+                if block_mode:
+                    flush_block()
+                continue
 
-            # Detect solver / integrator configuration
+            # Fast path for pure numeric Adams solver progress table rows
+            if not block_mode and stripped[0].isdigit():
+                tm_row = NUMERIC_TABLE_ROW_RE.match(line)
+                if tm_row:
+                    record_time(tm_row.group(1))
+                    continue
+
+            # Solver / integrator config
             im = INTEGRATOR_RE.search(line)
             if im:
                 result["solver_info"]["integrator"] = im.group(1).upper()
             fm = FORMULATION_RE.search(line)
             if fm and ("integrator" in result["solver_info"] or "FORMULATION" in line.upper()):
                 result["solver_info"]["formulation"] = fm.group(1).upper()
-            for sp in SOLVER_PARAM_RE.finditer(line):
-                result["solver_info"][sp.group(1).lower()] = sp.group(2)
+            if "=" in line:
+                for sp in SOLVER_PARAM_RE.finditer(line):
+                    result["solver_info"][sp.group(1).lower()] = sp.group(2)
 
-            # Detect completion / termination status
-            if re.search(r"simulation\s+completed|finished\s+normally|end\s+of\s+adams|completed\s+successfully", line, re.I):
+            if COMPLETION_RE.search(line):
                 saw_completion = True
-            if re.search(r"simulation\s+failed|execution\s+terminated|terminated\s+abnormally|aborting\s+simulation|cannot\s+continue", line, re.I):
+            if ABORT_RE.search(line):
                 saw_abort = True
 
-            # Check diagnostic rules (skip harmless "0 errors" summary lines)
-            if not ZERO_ERROR_LINE_RE.search(line):
+            # Rules check (guard against "0 errors")
+            is_zero_err = bool(ZERO_ERROR_LINE_RE.search(line))
+            if not is_zero_err:
                 for rule_id, pattern, advice in DIAGNOSTIC_RULES:
                     if rule_id not in triggered_rules and pattern.search(line):
                         triggered_rules.add(rule_id)
                         result["diagnostics"].append({"code": rule_id, "advice": advice})
 
-            # Gruebler / DOF lines
-            if re.search(r"gruebler|degrees\s+of\s+freedom|number\s+of\s+dof", line, re.I):
+            # Gruebler / DOF
+            if GRUEBLER_LINE_RE.search(line):
                 if len(result["gruebler_lines"]) < 15:
                     result["gruebler_lines"].append(stripped)
+                gm = GRUEBLER_NUM_RE.search(line)
+                if gm and result["gruebler_dof"] is None:
+                    result["gruebler_dof"] = int(gm.group(1))
 
-            # Redundant constraint mentions
-            if re.search(r"redundant|removed\s+from\s+the\s+analysis", line, re.I):
+            # Redundant constraints
+            if REDUNDANT_LINE_RE.search(line):
                 result["counts"]["redundant_mentions"] += 1
                 record_entities(stripped)
                 if len(result["redundant_lines"]) < max_items and stripped not in result["redundant_lines"]:
                     result["redundant_lines"].append(stripped)
 
-            # Simulation time stamps ("Time = 0.25", "At time 0.25", "TIME: 1.5e-2")
-            time_match = re.search(
-                r"\btime\s*(?:[=:]\s*|\s+(?:is\s+)?)(?=[+-]?\d)([+-]?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?)",
-                line,
-                re.I,
-            )
-            if time_match:
-                tval = time_match.group(1)
-                if len(result["time_progress"]) < 5:
-                    result["time_progress"].append(tval)
-                else:
-                    result["time_progress"][-1] = tval
+            # Timestamps
+            tm = TIME_RE.search(line)
+            if tm:
+                record_time(tm.group(1))
 
             # Multi-line ERROR / WARNING blocks
-            if re.match(r"^(?:ERROR|FATAL|\*\*\*\s*ERROR|----\s*ERROR)", stripped, re.I):
+            if ERROR_START_RE.match(stripped):
                 flush_block()
                 block_mode = "ERROR"
                 block_lines = [stripped]
                 continue
-            elif re.match(r"^(?:WARNING|\*\*\*\s*WARNING|----\s*WARNING)", stripped, re.I):
+            elif WARNING_START_RE.match(stripped):
                 flush_block()
                 block_mode = "WARNING"
                 block_lines = [stripped]
                 continue
             elif block_mode:
-                if stripped and (line.startswith(" ") or line.startswith("\t")) and len(block_lines) < 12:
+                if (line.startswith(" ") or line.startswith("\t")) and len(block_lines) < 12:
                     block_lines.append(stripped)
                     continue
                 else:
                     flush_block()
 
-            # Single-line inline errors (e.g., Command Window / aview.log)
-            if (
-                not block_mode
-                and not ZERO_ERROR_LINE_RE.search(line)
-                and re.search(r"\b(?:ERROR:|Command\s+failed|Syntax\s+error)\b", line, re.I)
-            ):
+            if not block_mode and not is_zero_err and INLINE_ERROR_RE.search(line):
                 result["counts"]["errors"] += 1
                 record_entities(stripped)
                 if len(result["errors"]) < max_items and stripped not in result["errors"]:
@@ -253,7 +299,6 @@ def parse_msg_file(filepath: Path, max_items: int = 30) -> Dict[str, Any]:
 
     flush_block()
 
-    # Cross-rule check: GSTIFF used during convergence/contact trouble
     integrator = result["solver_info"].get("integrator", "")
     if (
         integrator == "GSTIFF"
@@ -263,11 +308,12 @@ def parse_msg_file(filepath: Path, max_items: int = 30) -> Dict[str, Any]:
             0,
             {
                 "code": "gstiff_for_impact",
-                "advice": "Detected GSTIFF integrator during impact/convergence failure. Switch to HHT (Error=1e-4, Formulation=I3 or SI2) in Settings -> Solver -> Dynamics — HHT is much more stable for latching impact & contact chatter.",
+                "advice": "Detected GSTIFF integrator during impact/convergence failure. Switch to HHT (Error=1e-4, Formulation=I3 or SI2) in Settings -> Solver -> Dynamics — HHT is far more stable for impact & contact chatter.",
             },
         )
 
-    # Final status classification
+    result["suggested_patches"] = build_patch_suggestions(result, triggered_rules)
+
     if saw_abort or result["counts"]["errors"] > 0:
         result["status"] = "FAILED"
     elif saw_completion:
@@ -287,6 +333,8 @@ def format_markdown(res: Dict[str, Any]) -> str:
     lines.append(
         f"- **Stats**: {c['total_lines']} lines | Errors: **{c['errors']}** | Warnings: **{c['warnings']}** | Redundant mentions: **{c['redundant_mentions']}**"
     )
+    if res["gruebler_dof"] is not None:
+        lines.append(f"- **Gruebler DOF**: `{res['gruebler_dof']}`")
     if res["solver_info"]:
         si = ", ".join(f"{k}=`{v}`" for k, v in res["solver_info"].items())
         lines.append(f"- **Detected Solver Config**: {si}")
@@ -307,6 +355,14 @@ def format_markdown(res: Dict[str, Any]) -> str:
         lines.append("## Automated Root-Cause Hints")
         for d in res["diagnostics"]:
             lines.append(f"- **`{d['code']}`**: {d['advice']}")
+
+    if res["suggested_patches"]:
+        lines.append("")
+        lines.append("## Ready-to-Import Patch Snippet(s)")
+        for p in res["suggested_patches"]:
+            lines.append("```cmd")
+            lines.append(p)
+            lines.append("```")
 
     if res["redundant_lines"]:
         lines.append("")

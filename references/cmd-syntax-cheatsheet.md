@@ -13,22 +13,21 @@ Verified reference for generating clean, incremental, version-safe `.cmd` setup 
 - **No non-ASCII or spaces**: Model, Part, Marker, Geometry, Joint, Contact, Variable, and file paths MUST be ASCII `[A-Za-z_][A-Za-z0-9_]*`.
 - **Idempotency convention**: Prefix all AI-generated entities cleanly (`AI_MAR_`, `AI_JNT_`, `AI_JPRIM_`, `AI_MOT_`, `AI_SPR_`, `AI_TRQ_`, `AI_BUSH_`, `AI_CNT_`, `AI_MEA_`, `DV_`) so they never collide with CAD-imported names and are easy to modify or toggle off.
 
-### MMKS Unit Quick-Reference Table (Prevent 10^3 / 10^6 / 10^9 Mistakes!)
+### Multi-Unit Quick-Reference Table (`MMKS` / `MKS` / `IPS`)
+> **Fast-Path Tip**: Using `scripts/generate_adams_cmd.py` performs all `MMKS` / `MKS` / `IPS` unit conversions (`N·m -> N·mm`, `kg·m^2 -> kg·mm^2`, `deg -> rad`, material density) automatically with zero arithmetic errors!
 
-| Quantity | MMKS Unit | Typical Engineering Value / Pitfall Warning |
-| :--- | :--- | :--- |
-| Length / Clearance / `dmax` | `mm` | `0.05 – 0.1 mm` |
-| Mass | `kg` | `0.5 – 20 kg` |
-| Force | `N` | Adams automatically applies `F = m*a` unit consistency |
-| Time | `s` | `1.0 – 5.0 s` |
-| Gravity | `mm/s^2` | **`9806.65`** (NOT `9.81`!) |
-| Torque / Moment | `N·mm` | **`1 N·m = 1000 N·mm`** |
-| **Material Density** | **`kg/mm^3`** | Steel **`7.801e-6`**, Al 6061/7075 **`2.70e-6 – 2.81e-6`**, Ti-6Al-4V **`4.43e-6`** (NEVER `7800`!) |
-| Young's Modulus | `N/mm^2` (`MPa`) | Steel `2.07e5`, Al `7.17e4`, Ti `1.14e5` |
-| **Mass Inertia (`Ixx/Iyy/Izz`)** | **`kg·mm^2`** | **`1 kg·m^2 = 1.0e6 kg·mm^2`** (check CATIA Inertia Measure units!) |
-| Translational Stiffness / Damping | `N/mm`, `N·s/mm` | Spring `1 – 50 N/mm`, Bushing `1e4 – 1e6 N/mm` |
-| Rotational Stiffness (SFORCE `AZ`) | `N·mm/rad` | **`1 N·mm/deg = 57.2958 N·mm/rad`** |
-| Contact IMPACT `K`, `C`, `v_s`/`v_d` | `N/mm^e`, `N·s/mm`, `mm/s` | Steel-Steel: `K=5e4`, `e=1.5`, `C=10–50`, `dmax=0.05`, `v_s=1.0`, `v_d=10.0` |
+| Quantity | `MMKS` (Most CAD) | `MKS` (SI) | `IPS` (Imperial) | Pitfall Warning |
+| :--- | :---: | :---: | :---: | :--- |
+| Length / `dmax` | `mm` | `m` | `in` | `0.05 mm` = `5e-5 m` |
+| Mass | `kg` | `kg` | `lbm` | Adams handles `F=m*a` scaling internally |
+| Force | `N` | `N` | `lbf` | — |
+| Gravity | **`9806.65`** `mm/s^2` | `9.80665` `m/s^2` | `386.0886` `in/s^2` | Never enter `9.81` in `MMKS`! |
+| Torque / Moment | **`N·mm`** (`1 N·m = 1000`) | `N·m` | `lbf·in` | Watch 1000× factor vs `MKS`! |
+| **Material Density** | **`kg/mm^3`** (Steel `7.801e-6`, Al `2.74e-6`) | `kg/m^3` (`7801`) | `lbm/in^3` (`0.282`) | **NEVER enter `7800` in `MMKS`!** |
+| Young's Modulus | `N/mm^2` (`MPa`, Steel `2.07e5`) | `Pa` (`2.07e11`) | `psi` (`3.0e7`) | — |
+| **Inertia (`Ixx/Iyy/Izz`)** | **`kg·mm^2`** (`1 kg·m^2 = 1e6`) | `kg·m^2` | `lbm·in^2` | CATIA often outputs `kg·m^2`! |
+| SFORCE Rot. Stiffness (`AZ`) | `N·mm/rad` (`×57.2958` from `/deg`) | `N·m/rad` | `lbf·in/rad` | `AZ` & `WZ` are ALWAYS radians! |
+| Contact `K` / `C` / `v_s` | `5e4` / `30` / `1.0 mm/s` | `5e7` / `3e4` / `0.001 m/s` | `1e5` / `50` / `0.04 in/s` | Scale `K` & `dmax` with length unit! |
 
 ---
 

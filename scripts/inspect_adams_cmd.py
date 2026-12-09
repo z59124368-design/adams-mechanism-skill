@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """
-Parse an MSC/Hexagon Adams View exported Command File (.cmd) and produce a compact,
-structured summary of models, units, gravity, materials, parts, solid geometries
-(including CAD/Parasolid imports), markers (with 3-1-3 Euler Z-axis vectors),
-joints, motions, forces, contacts, measures, variables, solver settings, and blockers.
+High-speed, zero-dependency parser for MSC/Hexagon Adams View Command Files (.cmd).
+
+Extracts models, unit system (MMKS/MKS/IPS), gravity sanity checks, materials, CAD/Parasolid
+imports, parts, solid geometries, markers (with 3-1-3 Euler Z-axis unit vectors),
+spatial hinge-pair / coaxial-overconstraint hints, existing joints/motions/forces/contacts,
+solver settings, and actionable pre-flight blockers.
+
+Also supports `--emit-spec` to output a starter JSON configuration pre-populated with exact
+database paths for deterministic script generation via `generate_adams_cmd.py`.
 
 Zero external dependencies (Python 3.8+ standard library only).
 """
@@ -17,6 +22,29 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+
+# Fast-path prefix filter skips noisy display/color/polyline/view commands on giant CAD exports
+RELEVANT_CMD_PREFIXES = (
+    "defaults ",
+    "model ",
+    "file ",
+    "force ",
+    "material ",
+    "part ",
+    "marker ",
+    "geometry ",
+    "entity ",
+    "constraint ",
+    "contact ",
+    "measure ",
+    "variable ",
+    "ude ",
+    "friction ",
+    "executive_control",
+    "integrator",
+    "solver_settings",
+    "simulation ",
+)
 
 GEOM_NAME_KEYS = (
     "solid_name",
@@ -57,9 +85,18 @@ FORCE_NAME_KEYS = (
     "force_name",
 )
 
+EXPECTED_GRAVITY = {
+    "MMKS": (9806.65, "mm/s^2"),
+    "MKS": (9.80665, "m/s^2"),
+    "IPS": (386.0886, "in/s^2"),
+    "CGS": (980.665, "cm/s^2"),
+}
+
 
 def strip_comment(line: str) -> str:
     """Remove Adams '!' comments outside single or double quotes."""
+    if "!" not in line:
+        return line
     in_double = False
     in_single = False
     escaped = False
@@ -108,9 +145,8 @@ def parse_command(cmd: str) -> Tuple[str, Dict[str, str]]:
     """
     Split an Adams View command into (normalized_verb, {param_lower: raw_value}).
 
-    Uses a top-level scanner that respects quotes, escapes, nested parentheses (...),
-    and curly braces {...}, properly handling multi-line comma-separated quoted strings,
-    Adams expressions like (LOC_RELATIVE_TO({0, 0, 0}, .M.P.MAR)), and vector lists.
+    Respects quotes, escapes, arbitrary nested parentheses (...) and curly braces {...},
+    handling multi-line comma-separated strings and Adams expressions cleanly.
     """
     in_double = False
     in_single = False
@@ -118,7 +154,7 @@ def parse_command(cmd: str) -> Tuple[str, Dict[str, str]]:
     paren_depth = 0
     brace_depth = 0
 
-    eq_entries: List[Tuple[int, str, int]] = []  # (key_start, key_lower, eq_pos)
+    eq_entries: List[Tuple[int, str, int]] = []
     n = len(cmd)
     i = 0
     while i < n:
@@ -148,7 +184,6 @@ def parse_command(cmd: str) -> Tuple[str, Dict[str, str]]:
                 prev_ch = cmd[i - 1] if i > 0 else ""
                 next_ch = cmd[i + 1] if i + 1 < n else ""
                 if prev_ch not in ("=", "!", "<", ">") and next_ch != "=":
-                    # Scan backward over spaces to find parameter identifier
                     k_end = i - 1
                     while k_end >= 0 and cmd[k_end].isspace():
                         k_end -= 1
@@ -178,7 +213,6 @@ def normalize_string_expr(raw_val: Optional[str]) -> Optional[str]:
     if not raw_val:
         return raw_val
     val = raw_val.strip()
-    # Match sequence of quoted strings separated by commas or '//'
     parts = re.findall(r'"((?:[^"\\]|\\.)*)"', val)
     if len(parts) > 1:
         reconstructed = re.sub(r'"(?:[^"\\]|\\.)*"', "", val)
@@ -194,7 +228,6 @@ def clean_token(val: Optional[str]) -> str:
 
 
 def split_db_path(db_path: str) -> List[str]:
-    """Split '.MODEL.PART.OBJ' into ['MODEL', 'PART', 'OBJ']."""
     cleaned = db_path.strip().strip('"').strip("'").strip("()")
     return [seg for seg in cleaned.split(".") if seg]
 
@@ -205,7 +238,6 @@ def resolve_db_path(
     default_part: Optional[str] = None,
     expect_part_child: bool = False,
 ) -> Optional[str]:
-    """Resolve relative Adams names against active defaults when possible."""
     if not raw_path:
         return None
     cleaned = clean_token(raw_path)
@@ -236,7 +268,6 @@ def is_ascii(text: str) -> bool:
 
 
 def has_unsafe_name_chars(db_path: str) -> bool:
-    """Detect spaces or invalid characters in Adams database object segments."""
     if not db_path:
         return False
     for seg in split_db_path(db_path):
@@ -255,10 +286,24 @@ def parse_float_safe(raw: Optional[str]) -> Optional[float]:
         return None
 
 
+def parse_vec3_safe(raw: Optional[str]) -> Optional[Tuple[float, float, float]]:
+    if not raw:
+        return None
+    tokens = [t.strip() for t in raw.strip().strip("()").split(",")]
+    if len(tokens) != 3:
+        return None
+    vals: List[float] = []
+    for tok in tokens:
+        v = parse_float_safe(tok)
+        if v is None:
+            return None
+        vals.append(v)
+    return (vals[0], vals[1], vals[2])
+
+
 def parse_euler_z_axis(orientation: Optional[str], default_angle_unit: str = "deg") -> Optional[Tuple[float, float, float]]:
     """
-    Compute the local Z-axis unit vector from Adams Body-fixed 3-1-3 (Z-X-Z) Euler angles
-    (psi, theta, phi):
+    Compute local Z-axis unit vector from Adams Body-fixed 3-1-3 (Z-X-Z) Euler angles:
         z_local = (sin(psi)*sin(theta), -cos(psi)*sin(theta), cos(theta))
     """
     if not orientation:
@@ -293,18 +338,142 @@ def parse_euler_z_axis(orientation: Optional[str], default_angle_unit: str = "de
     return (snap(zx), snap(zy), snap(zz))
 
 
+def classify_unit_system(units: Dict[str, str]) -> str:
+    length = units.get("length", "").lower()
+    mass = units.get("mass", "").lower()
+    if length in ("mm", "millimeter", "millimeters") and mass in ("kg", "kilogram", "kilograms"):
+        return "MMKS"
+    if length in ("m", "meter", "meters") and mass in ("kg", "kilogram", "kilograms"):
+        return "MKS"
+    if length in ("in", "inch", "inches"):
+        return "IPS"
+    if length in ("cm", "centimeter", "centimeters"):
+        return "CGS"
+    return "UNKNOWN"
+
+
 def is_auto_geometry_marker(marker_short_name: str) -> bool:
-    """Heuristic to distinguish noisy CAD/Parasolid auto markers from user/key markers."""
     low = marker_short_name.lower()
     if low == "cm":
         return False
-    if re.fullmatch(r"psmar\d+", low):
-        return True
-    if re.fullmatch(r"marker_\d+", low):
-        return True
-    if re.fullmatch(r"mar_\d+", low):
+    if re.fullmatch(r"(?:psmar|marker_|mar_)\d+", low):
         return True
     return False
+
+
+def analyze_spatial_hints(
+    parts: Dict[str, Dict[str, Any]],
+    unit_system: str,
+) -> Dict[str, Any]:
+    """
+    Detect co-located user markers across mating parts (likely joint candidates)
+    and coaxial marker pairs on the same part pair (overconstraint warning).
+    """
+    tol = 1.0 if unit_system == "MMKS" else (0.001 if unit_system == "MKS" else 0.04)
+
+    # Gather global-frame user markers (those with numeric loc and relative_to ground/None)
+    markers_list: List[Dict[str, Any]] = []
+    marker_by_path: Dict[str, Dict[str, Any]] = {}
+    for p_path, p in parts.items():
+        for m in p["markers"]:
+            marker_by_path[m["path"]] = m
+
+    for p_path, p in parts.items():
+        for m in p["markers"]:
+            if m["auto_like"] or m["short_name"].lower() == "cm":
+                continue
+            loc = parse_vec3_safe(m["location"])
+            z_vec = m["z_axis"]
+            rel = (m.get("relative_to") or "").lower()
+            # Resolve zero-offset relative_to marker chain cleanly
+            if loc == (0.0, 0.0, 0.0) and m.get("relative_to") in marker_by_path:
+                ref = marker_by_path[m["relative_to"]]
+                loc = parse_vec3_safe(ref["location"])
+                if ref.get("z_axis") and m.get("orientation") in (None, "0.0d, 0.0d, 0.0d", "0, 0, 0"):
+                    z_vec = ref["z_axis"]
+                rel = (ref.get("relative_to") or "").lower()
+            if loc is not None and (not rel or rel.endswith(".ground")):
+                markers_list.append({
+                    "path": m["path"],
+                    "part": p_path,
+                    "loc": loc,
+                    "z_axis": z_vec,
+                })
+
+    colocated_pairs: List[Dict[str, Any]] = []
+    for i in range(len(markers_list)):
+        a = markers_list[i]
+        for j in range(i + 1, len(markers_list)):
+            b = markers_list[j]
+            if a["part"] == b["part"]:
+                continue
+            dx = a["loc"][0] - b["loc"][0]
+            dy = a["loc"][1] - b["loc"][1]
+            dz = a["loc"][2] - b["loc"][2]
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist <= tol:
+                z_aligned = None
+                if a["z_axis"] and b["z_axis"]:
+                    dot = abs(
+                        a["z_axis"][0] * b["z_axis"][0]
+                        + a["z_axis"][1] * b["z_axis"][1]
+                        + a["z_axis"][2] * b["z_axis"][2]
+                    )
+                    z_aligned = dot >= 0.99
+                colocated_pairs.append({
+                    "marker_a": a["path"],
+                    "marker_b": b["path"],
+                    "parts": sorted([a["part"], b["part"]]),
+                    "distance": round(dist, 4),
+                    "z_aligned": z_aligned,
+                })
+
+    # Detect coaxial hinge markers on the same part (e.g., M_H1_Left & M_H1_Right sharing a Z line)
+    coaxial_warnings: List[Dict[str, Any]] = []
+    by_part: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for m in markers_list:
+        by_part[m["part"]].append(m)
+    for part_path, mlist in by_part.items():
+        for i in range(len(mlist)):
+            a = mlist[i]
+            if not a["z_axis"]:
+                continue
+            for j in range(i + 1, len(mlist)):
+                b = mlist[j]
+                if not b["z_axis"]:
+                    continue
+                dot = abs(
+                    a["z_axis"][0] * b["z_axis"][0]
+                    + a["z_axis"][1] * b["z_axis"][1]
+                    + a["z_axis"][2] * b["z_axis"][2]
+                )
+                if dot < 0.995:
+                    continue
+                vx = b["loc"][0] - a["loc"][0]
+                vy = b["loc"][1] - a["loc"][1]
+                vz = b["loc"][2] - a["loc"][2]
+                dist = math.sqrt(vx * vx + vy * vy + vz * vz)
+                if dist <= tol:
+                    continue
+                # Cross product magnitude = perpendicular distance from b to line(a, z_axis)
+                za = a["z_axis"]
+                cx = vy * za[2] - vz * za[1]
+                cy = vz * za[0] - vx * za[2]
+                cz = vx * za[1] - vy * za[0]
+                perp = math.sqrt(cx * cx + cy * cy + cz * cz)
+                if perp <= tol:
+                    coaxial_warnings.append({
+                        "part": part_path,
+                        "marker_1": a["path"],
+                        "marker_2": b["path"],
+                        "axial_separation": round(dist, 3),
+                        "hint": "Coaxial hinge markers detected — if connecting the same mating part at both bearings, use Revolute + Cylindrical (NOT two Revolutes) to keep Redundant Constraints = 0.",
+                    })
+
+    return {
+        "colocated_pairs": colocated_pairs[:25],
+        "coaxial_warnings": coaxial_warnings[:15],
+    }
 
 
 def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
@@ -312,6 +481,7 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
         "file": str(filepath),
         "models": [],
         "units": {},
+        "unit_system": "UNKNOWN",
         "gravity": {},
         "materials": [],
         "imported_files": [],
@@ -326,6 +496,7 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
         "udes_and_friction": [],
         "non_ascii_names": [],
         "unsafe_names": [],
+        "spatial_hints": {},
         "stats": defaultdict(int),
     }
 
@@ -386,11 +557,17 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
 
     for _, cmd in iter_adams_commands(filepath):
         summary["stats"]["total_commands"] += 1
+        # Fast-path skip of display/view/polyline noise on huge CAD exports
+        head = cmd[:32].lower()
+        if not head.startswith(RELEVANT_CMD_PREFIXES):
+            summary["stats"]["skipped_commands"] += 1
+            continue
+
         verb, params = parse_command(cmd)
         if not verb:
             continue
 
-        # 0. Defaults tracking
+        # 0. Defaults
         if verb.startswith("defaults model"):
             if "model_name" in params:
                 current_model = clean_token(params["model_name"])
@@ -413,7 +590,7 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
                 if mname not in summary["models"]:
                     summary["models"].append(mname)
 
-        # 2. Imported CAD / Parasolid files
+        # 2. CAD imports
         elif verb.startswith("file parasolid read") or verb.startswith("file step read") or verb.startswith("file iges read"):
             summary["imported_files"].append({
                 "kind": verb,
@@ -470,7 +647,7 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
                 if "modal_neutral_file_name" in params:
                     p["mnf_file"] = clean_token(params.get("modal_neutral_file_name"))
 
-        # 6. Markers (create & modify)
+        # 6. Markers
         elif verb.startswith("marker create"):
             mname = resolve_db_path(params.get("marker_name"), current_model, current_part, expect_part_child=True)
             if mname:
@@ -510,7 +687,7 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
                 if "relative_to" in params:
                     m_obj["relative_to"] = clean_token(params["relative_to"])
 
-        # 7. Geometries (explicit create + CAD/Parasolid attributes)
+        # 7. Geometries
         elif verb.startswith("geometry create"):
             geom_name = None
             geom_kind = verb.replace("geometry create", "").strip()
@@ -533,7 +710,7 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
                 if len(segs) >= 3 and GEOM_SHORT_PREFIX_RE.match(segs[-1]) and ename not in marker_index:
                     register_geometry(ename, "solid (inferred from entity attributes)", authoritative=False)
 
-        # 8. Constraints (Joints, Primitives, Couplers, Motions)
+        # 8. Constraints
         elif (
             verb.startswith("constraint create joint")
             or verb.startswith("constraint create primitive_joint")
@@ -617,7 +794,7 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
                 "function": normalize_string_expr(params.get("function")),
             })
 
-        # 12. Design Variables
+        # 12. Variables
         elif verb.startswith("variable create") or verb.startswith("variable set"):
             vname = resolve_db_path(params.get("variable_name"), current_model)
             if vname:
@@ -639,7 +816,7 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
                 "joint": clean_token(params.get("joint_name")),
             })
 
-        # 14. Existing Solver Settings (useful for mirroring version-exact syntax!)
+        # 14. Existing Solver Settings
         elif (
             verb.startswith("executive_control")
             or verb.startswith("integrator")
@@ -648,13 +825,28 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
         ):
             summary["solver_settings"].append({"verb": verb, "params": params})
 
-    # Post-pass: compute blockers
+    # Post-pass: unit system, gravity check, spatial hints, blockers
+    unit_sys = classify_unit_system(summary["units"])
+    summary["unit_system"] = unit_sys
+
+    gravity_mismatch: Optional[str] = None
+    if unit_sys in EXPECTED_GRAVITY and summary["gravity"]:
+        gx = parse_float_safe(summary["gravity"].get("x_component_gravity")) or 0.0
+        gy = parse_float_safe(summary["gravity"].get("y_component_gravity")) or 0.0
+        gz = parse_float_safe(summary["gravity"].get("z_component_gravity")) or 0.0
+        g_mag = math.sqrt(gx * gx + gy * gy + gz * gz)
+        exp_g, g_unit = EXPECTED_GRAVITY[unit_sys]
+        if g_mag > 0.0 and (g_mag < exp_g * 0.2 or g_mag > exp_g * 5.0):
+            gravity_mismatch = (
+                f"Gravity magnitude is {g_mag:.3g}, but unit system is {unit_sys} "
+                f"(expected ~{exp_g} {g_unit} — classic 1000x unit mismatch!)"
+            )
+
     missing_or_zero_mass: List[str] = []
     parts_without_user_markers: List[str] = []
     material_without_geometry: List[str] = []
     for part_path, p in summary["parts"].items():
-        is_ground = p["short_name"].lower() == "ground"
-        if is_ground:
+        if p["short_name"].lower() == "ground":
             continue
         if p["type"] == "rigid_body":
             m_val = parse_float_safe(p["mass"])
@@ -671,15 +863,55 @@ def inspect_cmd_file(filepath: Path) -> Dict[str, Any]:
         if not user_markers:
             parts_without_user_markers.append(part_path)
 
+    summary["spatial_hints"] = analyze_spatial_hints(summary["parts"], unit_sys)
     summary["blockers"] = {
         "non_ascii_names": summary["non_ascii_names"],
         "unsafe_names": summary["unsafe_names"],
+        "gravity_unit_mismatch": gravity_mismatch,
         "missing_or_zero_mass": missing_or_zero_mass,
         "material_without_geometry": material_without_geometry,
         "parts_without_user_markers": parts_without_user_markers,
     }
     summary["stats"] = dict(summary["stats"])
     return summary
+
+
+def build_starter_spec(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Emit a starter JSON spec ready for `generate_adams_cmd.py`."""
+    model = summary["models"][0] if summary["models"] else ".MODEL_1"
+    unit_sys = summary["unit_system"] if summary["unit_system"] != "UNKNOWN" else "MMKS"
+    non_ground_parts = [p for p, info in summary["parts"].items() if info["short_name"].lower() != "ground"]
+    return {
+        "model_name": model,
+        "unit_system": unit_sys,
+        "gravity_field_name": summary["gravity"].get("gravity_field_name", f"{model}.gravity"),
+        "expected_dof": 1,
+        "parts_mass": [
+            {"part": p, "material": "aluminum"} for p in non_ground_parts
+        ],
+        "joints": [
+            {
+                "name": "FIX_BASE",
+                "type": "fixed",
+                "i_part": non_ground_parts[0] if non_ground_parts else f"{model}.Base",
+                "j_part": f"{model}.ground",
+                "ref_marker": None,
+            }
+        ],
+        "motions": [],
+        "torsion_springs": [],
+        "bistops": [],
+        "contacts": [],
+        "joint_frictions": [],
+        "bushings": [],
+        "measures": [],
+        "worst_case": {
+            "friction_high_factor": 1.8,
+            "spring_low_factor": 0.85,
+            "spring_high_factor": 1.15,
+            "drag_high_factor": 1.5,
+        },
+    }
 
 
 def format_markdown(summary: Dict[str, Any], show_all_markers: bool, max_markers: int) -> str:
@@ -690,26 +922,26 @@ def format_markdown(summary: Dict[str, Any], show_all_markers: bool, max_markers
     lines.append(f"- **Model(s)**: {models}")
     if summary["units"]:
         u = ", ".join(f"{k}=`{v}`" for k, v in summary["units"].items())
-        lines.append(f"- **Units**: {u}")
+        lines.append(f"- **Units**: **{summary['unit_system']}** ({u})")
     else:
-        lines.append("- **Units**: _(not explicit in file — confirm with user, e.g. MMKS)_")
+        lines.append("- **Units**: _(not explicit in file — confirm with user, e.g. MMKS / MKS / IPS)_")
     if summary["gravity"]:
         g = ", ".join(f"{k}=`{v}`" for k, v in summary["gravity"].items())
         lines.append(f"- **Gravity**: {g}")
     else:
-        lines.append("- **Gravity**: _(not explicit in file — confirm -Y or -Z with user)_")
+        lines.append("- **Gravity**: _(not explicit in file — confirm direction with user)_")
 
     if summary["materials"]:
         mats = ", ".join(f"`{m['name']}`" for m in summary["materials"])
         lines.append(f"- **Materials defined**: {mats}")
-
     if summary["imported_files"]:
         imps = ", ".join(f"`{f['file_name']}` ({f['kind']})" for f in summary["imported_files"])
         lines.append(f"- **CAD Imports**: {imps}")
 
-    # Actionable blockers upfront
     b = summary["blockers"]
     blocker_lines: List[str] = []
+    if b["gravity_unit_mismatch"]:
+        blocker_lines.append(f"- **CRITICAL Gravity/Unit Mismatch**: {b['gravity_unit_mismatch']}")
     if b["non_ascii_names"]:
         blocker_lines.append(
             "- **Non-ASCII database names** (high risk of Solver/Insight crash): "
@@ -727,7 +959,7 @@ def format_markdown(summary: Dict[str, Any], show_all_markers: bool, max_markers
         )
     if b["material_without_geometry"]:
         blocker_lines.append(
-            "- **Material assigned but no solid geometry found in `.cmd`** (verify CAD `.xmt_txt` import or assign explicit mass): "
+            "- **Material assigned but no solid geometry detected in `.cmd`** (verify CAD import or assign explicit mass): "
             + ", ".join(f"`{x}`" for x in b["material_without_geometry"][:10])
         )
     if b["parts_without_user_markers"]:
@@ -740,6 +972,20 @@ def format_markdown(summary: Dict[str, Any], show_all_markers: bool, max_markers
         lines.append("")
         lines.append("## Pre-Flight Checks & Blockers")
         lines.extend(blocker_lines)
+
+    sh = summary.get("spatial_hints", {})
+    if sh.get("colocated_pairs") or sh.get("coaxial_warnings"):
+        lines.append("")
+        lines.append("## Spatial Topology Hints (Auto-Detected)")
+        for pair in sh.get("colocated_pairs", []):
+            align_str = "Z-aligned" if pair["z_aligned"] is True else ("Z-MISALIGNED!" if pair["z_aligned"] is False else "Z unknown")
+            lines.append(
+                f"- **Co-located Marker Pair** (d={pair['distance']}): `{pair['marker_a']}` <-> `{pair['marker_b']}` [{align_str}]"
+            )
+        for cw in sh.get("coaxial_warnings", []):
+            lines.append(
+                f"- **Coaxial Overconstraint Alert** on `{cw['part']}`: `{cw['marker_1']}` & `{cw['marker_2']}` (axial sep={cw['axial_separation']}) — {cw['hint']}"
+            )
 
     lines.append("")
     lines.append(f"## Parts ({len(summary['parts'])})")
@@ -837,6 +1083,7 @@ def main():
     parser = argparse.ArgumentParser(description="Inspect an exported Adams View .cmd file.")
     parser.add_argument("cmd_file", help="Path to exported Adams View .cmd file")
     parser.add_argument("--json", action="store_true", help="Output raw JSON instead of Markdown")
+    parser.add_argument("--emit-spec", action="store_true", help="Output starter JSON spec for generate_adams_cmd.py")
     parser.add_argument("--all-markers", action="store_true", help="Include auto-generated MARKER_*/PSMAR* markers")
     parser.add_argument("--max-markers", type=int, default=20, help="Max markers displayed per part (default: 20)")
     args = parser.parse_args()
@@ -847,7 +1094,9 @@ def main():
         sys.exit(1)
 
     summary = inspect_cmd_file(path)
-    if args.json:
+    if args.emit_spec:
+        print(json.dumps(build_starter_spec(summary), indent=2, ensure_ascii=False))
+    elif args.json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
     else:
         print(format_markdown(summary, show_all_markers=args.all_markers, max_markers=args.max_markers))
