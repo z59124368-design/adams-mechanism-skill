@@ -90,28 +90,48 @@ flowchart LR
 
 **前置条件**：仅需 **Python 3.8+**（无需 `pip install` 任何包），支持 Windows / macOS / Linux。
 
-### Windows（PowerShell — 常见于 Adams 工作站）
+### 方式一：一句话让 AI 智能体自动安装（最推荐）
+
+在 **Antigravity / Claude Code / Cursor / Codex** 中直接复制发送下面这段话，让智能体自动完成克隆、校验与自检：
+
+```text
+请帮我从 https://github.com/z59124368-design/adams-mechanism-skill.git 安装（若已存在则 git pull 更新）adams-mechanism-skill 到当前 AI 客户端对应的全局 skills 目录（Antigravity: ~/.gemini/config/skills/adams-mechanism-skill；Claude Code: ~/.claude/skills/adams-mechanism-skill；Cursor: ~/.cursor/skills/adams-mechanism-skill；Codex: ~/.agents/skills/adams-mechanism-skill），然后运行 `python -m unittest discover -s tests -v`（macOS/Linux 用 python3）验证全部测试通过并告诉我是否就绪。
+```
+
+**English prompt:**
+```text
+Install (or update via `git pull`) `adams-mechanism-skill` from https://github.com/z59124368-design/adams-mechanism-skill.git into your global skills directory (`~/.gemini/config/skills/adams-mechanism-skill`, `~/.claude/skills/adams-mechanism-skill`, `~/.cursor/skills/adams-mechanism-skill`, or `~/.agents/skills/adams-mechanism-skill`), then run `python -m unittest discover -s tests -v` (or `python3`) inside it to verify the installation.
+```
+
+### 方式二：使用 `npx skills` 一键安装（如已安装 Node.js）
+```bash
+npx skills add https://github.com/z59124368-design/adams-mechanism-skill
+```
+
+### 方式三：手动终端克隆
+
+#### Windows（PowerShell — 常见于 Adams 工作站）
 ```powershell
 # Antigravity
-git clone https://github.com/<your-username>/adams-mechanism-skill.git "$env:USERPROFILE\.gemini\config\skills\adams-mechanism-skill"
+git clone https://github.com/z59124368-design/adams-mechanism-skill.git "$env:USERPROFILE\.gemini\config\skills\adams-mechanism-skill"
 
 # Claude Code
-git clone https://github.com/<your-username>/adams-mechanism-skill.git "$env:USERPROFILE\.claude\skills\adams-mechanism-skill"
+git clone https://github.com/z59124368-design/adams-mechanism-skill.git "$env:USERPROFILE\.claude\skills\adams-mechanism-skill"
 
 # Cursor
-git clone https://github.com/<your-username>/adams-mechanism-skill.git "$env:USERPROFILE\.cursor\skills\adams-mechanism-skill"
+git clone https://github.com/z59124368-design/adams-mechanism-skill.git "$env:USERPROFILE\.cursor\skills\adams-mechanism-skill"
 
 # Codex
-git clone https://github.com/<your-username>/adams-mechanism-skill.git "$env:USERPROFILE\.agents\skills\adams-mechanism-skill"
+git clone https://github.com/z59124368-design/adams-mechanism-skill.git "$env:USERPROFILE\.agents\skills\adams-mechanism-skill"
 ```
 *(若目标电脑未安装 Git，可在 GitHub 点 `Code -> Download ZIP` 解压后重命名为 `adams-mechanism-skill`，放入上述 `skills\` 目录使 `SKILL.md` 位于其根目录即可。)*
 
-### macOS / Linux
+#### macOS / Linux
 ```bash
-git clone https://github.com/<your-username>/adams-mechanism-skill.git ~/.gemini/config/skills/adams-mechanism-skill
+git clone https://github.com/z59124368-design/adams-mechanism-skill.git ~/.gemini/config/skills/adams-mechanism-skill
 ```
 
-### 验证安装 & 拉取后续更新
+#### 验证安装 & 拉取后续更新
 ```powershell
 cd "$env:USERPROFILE\.gemini\config\skills\adams-mechanism-skill"
 python -m unittest discover -s tests -v    # 应看到 Ran 9 tests ... OK
