@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# MSC/Hexagon Adams binary, solver & temporary artifacts
+*.bin
+*.res
+*.req
+*.gra
+*.mtx
+*.out
+*.adm
+*.acf
+*.msg
+*.xmt_bin
+*.xmt_txt
+*.mnf
+*.bak
+aview.log
+aview.cmd
+aviewBS.cmd
+
+# Local scratch & test models
+scratch/
+local_models/
