@@ -1,5 +1,5 @@
 ---
-name: adams-mechanism-setup
+name: adams-mechanism-skill
 description: >-
   Assist engineers in inspecting imported CAD mechanism models in MSC/Hexagon Adams View,
   designing reliability verification setups (especially folding/deployable mechanisms from CATIA/SolidWorks),

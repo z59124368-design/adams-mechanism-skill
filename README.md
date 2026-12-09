@@ -1,6 +1,6 @@
 # Adams Mechanism Setup & Reliability Verification Skill
 
-An Agent Skill (`adams-mechanism-setup`) for **MSC/Hexagon Adams View** mechanism modeling and reliability verification — purpose-built for **CATIA / SolidWorks folding and deployable mechanisms** (solar arrays, deployable booms, folding wings, scissor linkages, spring-driven latching hinges).
+An Agent Skill (`adams-mechanism-skill`) for **MSC/Hexagon Adams View** mechanism modeling and reliability verification — purpose-built for **CATIA / SolidWorks folding and deployable mechanisms** (solar arrays, deployable booms, folding wings, scissor linkages, spring-driven latching hinges).
 
 ## Core Workflow Architecture
 
@@ -54,29 +54,29 @@ Clone directly into your AI coding agent's global skills directory:
 
 ```powershell
 # Antigravity
-git clone https://github.com/<your-username>/adams-mechanism-setup.git "$env:USERPROFILE\.gemini\config\skills\adams-mechanism-setup"
+git clone https://github.com/<your-username>/adams-mechanism-skill.git "$env:USERPROFILE\.gemini\config\skills\adams-mechanism-skill"
 
 # Claude Code
-git clone https://github.com/<your-username>/adams-mechanism-setup.git "$env:USERPROFILE\.claude\skills\adams-mechanism-setup"
+git clone https://github.com/<your-username>/adams-mechanism-skill.git "$env:USERPROFILE\.claude\skills\adams-mechanism-skill"
 
 # Cursor
-git clone https://github.com/<your-username>/adams-mechanism-setup.git "$env:USERPROFILE\.cursor\skills\adams-mechanism-setup"
+git clone https://github.com/<your-username>/adams-mechanism-skill.git "$env:USERPROFILE\.cursor\skills\adams-mechanism-skill"
 
 # Codex
-git clone https://github.com/<your-username>/adams-mechanism-setup.git "$env:USERPROFILE\.agents\skills\adams-mechanism-setup"
+git clone https://github.com/<your-username>/adams-mechanism-skill.git "$env:USERPROFILE\.agents\skills\adams-mechanism-skill"
 ```
 
 ### macOS / Linux
 ```bash
-git clone https://github.com/<your-username>/adams-mechanism-setup.git ~/.gemini/config/skills/adams-mechanism-setup
+git clone https://github.com/<your-username>/adams-mechanism-skill.git ~/.gemini/config/skills/adams-mechanism-skill
 ```
 
 ### Local Development Symlink (macOS)
 If you develop this Skill in a local workspace and want Antigravity to load your live edits automatically:
 
 ```bash
-rm -rf ~/.gemini/config/skills/adams-mechanism-setup
-ln -s "/path/to/this/repo" ~/.gemini/config/skills/adams-mechanism-setup
+rm -rf ~/.gemini/config/skills/adams-mechanism-skill
+ln -s "/path/to/this/repo" ~/.gemini/config/skills/adams-mechanism-skill
 ```
 
 ---
@@ -108,7 +108,7 @@ python3 -m unittest discover -s tests -v
 Once installed on your Adams machine, start a new session with:
 
 ```text
-请使用本地的 adams-mechanism-setup skill 协助我完成 CATIA 折叠展开机构在 Adams View 中的可靠性验证配置。
+请使用本地的 adams-mechanism-skill skill 协助我完成 CATIA 折叠展开机构在 Adams View 中的可靠性验证配置。
 
 当前背景：
 1. 模型由 CATIA 导出 STEP AP214 后导入 Adams View，需要验证：不卡死/能展开、到位冲击可控且能可靠锁紧、定位精度达标、零件载荷校核。
